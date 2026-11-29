@@ -109,7 +109,15 @@ class ExpertLayer:
         self.layer = layer
         base = os.path.join(root, "experts", f"exlr8-layer-{layer:03d}")
         self.index = SafeFile(base + ".index.safetensors")
-        self.geo = Geometry.from_meta(self.index.meta)
+        meta = dict(self.index.meta)
+        if "hidden_size" not in meta:
+            # An index file without geometry keys (the Sage release): take it from the tensors (signs.in is [H],
+            # kK.gate.svh is [E, I]). The layer counts are not used from here.
+            hdr = self.index.header
+            svh = next(n for n in hdr if n.endswith(".gate.svh") and not n.startswith("shared."))
+            meta.update(hidden_size=hdr["signs.in"]["shape"][0], moe_intermediate_size=hdr[svh]["shape"][1],
+                        routed_experts=hdr[svh]["shape"][0], num_hidden_layers=0, first_moe_layer=0)
+        self.geo = Geometry.from_meta(meta)
         self.widths = [int(k) for k in self.index.meta["widths"].split(",")]
         self.shared_widths = [int(k) for k in self.index.meta["shared_widths"].split(",")]
         self.base = base

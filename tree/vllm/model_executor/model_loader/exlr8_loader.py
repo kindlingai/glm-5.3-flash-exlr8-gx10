@@ -44,7 +44,11 @@ def _file_tensors(f, device) -> "iter[tuple[str, torch.Tensor]]":
         owned.update(f"{m}.{k}" for k in ("record", "checksum") + ref.DATA[fmt])
     for n in stored:
         if n not in owned:
-            yield names.get(n, n), f.get(n)
+            t = f.get(n)
+            # The Sage release stores the KDA conv kernels as [channels, k]; the parameter is [channels, 1, k].
+            if n.endswith("_conv1d.weight") and t.ndim == 2:
+                t = t.unsqueeze(1)
+            yield names.get(n, n), t
 
 
 def dense_weights(root: str, layers: int, device) -> "iter[tuple[str, torch.Tensor]]":

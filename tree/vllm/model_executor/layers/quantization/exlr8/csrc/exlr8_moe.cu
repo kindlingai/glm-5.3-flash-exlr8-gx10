@@ -134,6 +134,47 @@ __device__ __forceinline__ half2 decode_pair(uint32_t x0, uint32_t x1)
     return __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) decode_pair8(x0, x1), __NV_E4M3));
 }
 
+// pmcgx (FORMAT.md "Codebook"): one 20-bit state per PAIR of weights.
+// x1 = state * 0xCBAC1FED, x2 = state * 0xBCA14C51, both through mcg's lop3; the halves cross:
+// weight 2p = fp16(x1.lo) + fp16(x2.hi), weight 2p + 1 = fp16(x1.hi) + fp16(x2.lo). Then E4M3 rounding as for mcg.
+// Selected for the whole build with -DEXLR8_PMCGX=1 (a release whose MoE layers are all pmcgx, K4 only).
+#ifndef EXLR8_PMCGX
+#define EXLR8_PMCGX 0
+#endif
+__device__ __forceinline__ uint32_t decode_state8(uint32_t w)
+{
+    w &= 0xfffffu;
+    uint32_t x1 = w * 0xCBAC1FEDu;
+    uint32_t x2 = w * 0xBCA14C51u;
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x2));
+    h2u a, b;
+    a.u = x1;
+    b.u = x2;
+    const half2 v = __hadd2(a.h, __lowhigh2highlow(b.h));
+    return __nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(v), __NV_SATFINITE, __NV_E4M3);
+}
+
+__device__ __forceinline__ half2 decode_state(uint32_t w)
+{
+    return __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) decode_state8(w), __NV_E4M3));
+}
+
+// Four pair states -> this lane's 8 weights, in the layouts the two decode8 overloads give.
+__device__ __forceinline__ void decode4(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3, FragB& f0, FragB& f1)
+{
+    f0.v[0] = decode_state(s0);
+    f0.v[1] = decode_state(s1);
+    f1.v[0] = decode_state(s2);
+    f1.v[1] = decode_state(s3);
+}
+
+__device__ __forceinline__ void decode4(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3, uint32_t& f0, uint32_t& f1)
+{
+    f0 = decode_state8(s0) | decode_state8(s1) << 16;
+    f1 = decode_state8(s2) | decode_state8(s3) << 16;
+}
+
 __device__ __forceinline__ void decode8(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
                                         uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7, FragB& f0, FragB& f1)
 {
@@ -201,9 +242,15 @@ __device__ __forceinline__ void decode_tile(uint32_t word, const TileLane<K>& tl
     const uint32_t b = __shfl_sync(0xffffffffu, word, tl.src_b);
     if constexpr (K == 4)
     {
+#if EXLR8_PMCGX
+        // Lane l's word holds stream bits [32l, 32l + 32) of the tile, MSB first. Pair p = 4l + j is the 20 bits
+        // ending at bit 8 (p + 1) = 32l + 8 (j + 1): j = 0 takes 12 bits of the previous word, j = 1 four.
+        decode4((a << 8) | (b >> 24), (a << 16) | (b >> 16), b >> 8, b, f0, f1);
+#else
         uint32_t s;
         asm("shf.r.wrap.b32 %0, %1, %2, 20;" : "=r"(s) : "r"(b), "r"(a));
         decode8(s >> 8, s >> 4, s, b >> 16, b >> 12, b >> 8, b >> 4, b, f0, f1);
+#endif
     }
     else if constexpr (K == 2)
     {
