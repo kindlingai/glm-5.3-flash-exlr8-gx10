@@ -40,9 +40,40 @@ def codebook(states: torch.Tensor) -> torch.Tensor:
     return v.clamp(-448, 448).to(torch.float8_e4m3fn).float()
 
 
-def decode_tiles(raw: torch.Tensor, K: int) -> torch.Tensor:
+MCG2 = 0xBCA14C51
+# The codebook of the EXPERT trellis units: "pmcgx" (one 20-bit state per pair of weights, FORMAT.md "Codebook") or
+# "mcg". Dense trellis matrices stay mcg (the Sage release's dense files name mcg), so only expert_unit and
+# shared_dense_weights pass this.
+import os as _os
+CODEBOOK = _os.environ.get("VLLM_EXLR8_CODEBOOK", "mcg")
+
+
+def codebook_pair(states: torch.Tensor) -> torch.Tensor:
+    """20-bit pair states [...] -> fp32 [..., 2]: pmcgx, then E4M3 rounding. Weight 2p is x1's low half plus x2's high
+    half, weight 2p + 1 x1's high half plus x2's low half (kindlingai/exlr8 loader/exlr8.py codebook_f16)."""
+    w = states & 0xFFFFF
+    x1 = (((w * MCG) & 0xFFFFFFFF) & 0x8FFF8FFF) ^ 0x3B603B60
+    x2 = (((w * MCG2) & 0xFFFFFFFF) & 0x8FFF8FFF) ^ 0x3B603B60
+
+    def fp16(v):
+        return ((v ^ 0x8000) - 0x8000).to(torch.int16).view(torch.float16)
+    v = torch.stack([fp16(x1 & 0xFFFF) + fp16(x2 >> 16), fp16(x1 >> 16) + fp16(x2 & 0xFFFF)], -1).float()
+    return v.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+
+
+def decode_tiles(raw: torch.Tensor, K: int, cb: str = "mcg") -> torch.Tensor:
     """uint8 [n, 32K] -> fp32 [n, 16, 16], (input, output) within each tile."""
     n = raw.shape[0]
+    if cb == "pmcgx":
+        b = raw.reshape(n, 16 * K, 2).long()
+        words = (b[..., 0] | (b[..., 1] << 8)).reshape(n, 8 * K, 2).flip(-1).reshape(n, 16 * K)
+        bits = ((words.unsqueeze(-1) >> torch.arange(15, -1, -1, device=raw.device)) & 1).reshape(n, 256 * K)
+        ends = (torch.arange(128, device=raw.device) + 1) * (2 * K)          # pair p: the 20 bits ending at bit 2K(p+1)
+        idx = (ends.unsqueeze(1) - 20 + torch.arange(20, device=raw.device)) % (256 * K)
+        states = (bits[:, idx] << torch.arange(19, -1, -1, device=raw.device)).sum(-1)
+        out = torch.empty(n, 256, dtype=torch.float32, device=raw.device)
+        out[:, tile_perm().to(raw.device)] = codebook_pair(states).reshape(n, 256)
+        return out.view(n, 16, 16)
     b = raw.reshape(n, 16 * K, 2).long()
     words = (b[..., 0] | (b[..., 1] << 8)).reshape(n, 8 * K, 2).flip(-1).reshape(n, 16 * K)
     bits = (words.unsqueeze(-1) >> torch.arange(15, -1, -1, device=raw.device)) & 1
@@ -55,15 +86,15 @@ def decode_tiles(raw: torch.Tensor, K: int) -> torch.Tensor:
     return out.view(n, 16, 16)
 
 
-def tiles_out_major(raw: torch.Tensor, K: int, rows: int, cols: int) -> torch.Tensor:
+def tiles_out_major(raw: torch.Tensor, K: int, rows: int, cols: int, cb: str = "mcg") -> torch.Tensor:
     """Tiles stored [k16][c] (gate/up units, output-sharded dense entries) -> (rows, cols)."""
-    return decode_tiles(raw.reshape(-1, 32 * K), K).view(rows // 16, cols // 16, 16, 16) \
+    return decode_tiles(raw.reshape(-1, 32 * K), K, cb).view(rows // 16, cols // 16, 16, 16) \
         .permute(0, 2, 1, 3).reshape(rows, cols)
 
 
-def tiles_in_major(raw: torch.Tensor, K: int, cols: int) -> torch.Tensor:
+def tiles_in_major(raw: torch.Tensor, K: int, cols: int, cb: str = "mcg") -> torch.Tensor:
     """Tiles stored [b][r][c] (down units, input-sharded dense entries) -> (128, cols)."""
-    return decode_tiles(raw.reshape(-1, 32 * K), K).view(cols // 128, 8, 8, 16, 16) \
+    return decode_tiles(raw.reshape(-1, 32 * K), K, cb).view(cols // 128, 8, 8, 16, 16) \
         .permute(1, 3, 0, 2, 4).reshape(128, cols)
 
 
@@ -90,8 +121,8 @@ def expert_unit(raw: torch.Tensor, proj: str, K: int, H: int, chan: torch.Tensor
     down: (128, H), chan = the unit's suh, block = sv_block, signs = signs.out."""
     hside = signs.float() * block.float().repeat_interleave(128)
     if proj == "down":
-        return reconstruct(tiles_in_major(raw, K, H), chan, hside)
-    return reconstruct(tiles_out_major(raw, K, H, 128), hside, chan)
+        return reconstruct(tiles_in_major(raw, K, H, CODEBOOK), chan, hside)
+    return reconstruct(tiles_out_major(raw, K, H, 128, CODEBOOK), hside, chan)
 
 
 def dense(rec, t: dict) -> torch.Tensor:
@@ -141,7 +172,7 @@ def shared_dense_weights(slab, off, ks, blk, ch, signs, H: int, E: int, upr: int
         cols = []
         for j in range(upr):
             o = int(off[E, p, j])
-            T = tiles_out_major(slab[o:o + H * 16 * K], K, H, 128)
+            T = tiles_out_major(slab[o:o + H * 16 * K], K, H, 128, CODEBOOK)
             cols.append(hside[:, None] * (T @ had) * ch[E, p, 128 * j:128 * j + 128].float()[None, :])
         gu.append(torch.cat(cols, 1))
     w = torch.cat(gu, 1)                                   # (H, 2 I), rows = physical input channels
@@ -152,6 +183,6 @@ def shared_dense_weights(slab, off, ks, blk, ch, signs, H: int, E: int, upr: int
     rows = []
     for j in range(upr):
         o = int(off[E, 2, j])
-        T = tiles_in_major(slab[o:o + H * 16 * K], K, H)
+        T = tiles_in_major(slab[o:o + H * 16 * K], K, H, CODEBOOK)
         rows.append(reconstruct(T, ch[E, 2, 128 * j:128 * j + 128], svh))
     return wp.T.contiguous(), torch.cat(rows, 0).T.contiguous()

@@ -37,6 +37,8 @@ class Exlr8Config(QuantizationConfig):
     def __init__(self, widths: str | None = None) -> None:
         super().__init__()
         self.widths = widths or os.environ.get("VLLM_EXLR8_WIDTHS", "k4")
+        if os.environ.get("VLLM_EXLR8_CODEBOOK", "mcg") == "pmcgx" and self.widths != "k4":
+            raise ValueError("exlr8: the pmcgx kernel decode is written for K4 only (VLLM_EXLR8_WIDTHS=k4)")
 
     def get_name(self) -> str:
         return "exlr8"
@@ -88,6 +90,10 @@ def _ext(H: int, E: int, upr: int):
     if key not in _exts:
         flags = ["-O3", "-DEXLR8_TORCH", "-gencode=arch=compute_121a,code=sm_121a", f"-DEXLR8_H={H}",
                  f"-DEXLR8_E={E}", f"-DEXLR8_UPR={upr}"] + os.environ.get("VLLM_EXLR8_FLAGS", "").split()
+        # VLLM_EXLR8_CODEBOOK=pmcgx builds the pair-codebook decode (a release whose expert files are all pmcgx, such
+        # as the Sage one). reference.py reads the same variable for the shared expert's dense copy.
+        if os.environ.get("VLLM_EXLR8_CODEBOOK", "mcg") == "pmcgx":
+            flags.append("-DEXLR8_PMCGX=1")
         # The source and flags are in the name: torch reused a stale build of a changed kernel under one name.
         import hashlib
 
