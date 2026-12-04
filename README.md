@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is archived.** This recipe is legacy and has been superseded by
+> [Tessera](https://github.com/kindlingai/tessera), Kindling's inference engine. Current recipes, Tessera recipes
+> included, live in [kindlingai/recipes](https://github.com/kindlingai/recipes), the Kindling recipes monorepo: the
+> [recipe index](https://github.com/kindlingai/recipes#recipes) lists every current recipe. Open issues and pull
+> requests in kindlingai/recipes.
+>
+> The rest of this README is the recipe as it was when this repo was archived.
+
 # GLM-5.3-Flash exlr8 recipe (GB10, TP=1/2/3/4)
 
 > [!WARNING]
